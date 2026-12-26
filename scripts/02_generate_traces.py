@@ -44,6 +44,12 @@ from marginal_unmix.prompts import (
     has_valid_single_think_block,
     prompt_ends_with_think,
 )
+from marginal_unmix.fast_qwen3 import (
+    FastQwen3ThreeStreamEngine,
+    ThreeStreamJob,
+    ThreeStreamJobResult,
+    is_fast_qwen3_available,
+)
 from marginal_unmix.three_stream import decode_three_stream_batch
 from marginal_unmix.vllm_utils import GenerationEngine, collect_eos_token_ids
 
@@ -72,6 +78,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-guided-tokens", type=int, default=None)
     parser.add_argument("--handoff-w", type=float, default=HANDOFF_W)
     parser.add_argument("--hf-prompt-batch-size", type=int, default=1)
+    parser.add_argument(
+        "--three-stream-engine",
+        type=str,
+        choices=["auto", "fast", "hf"],
+        default="auto",
+        help="Phase A 3-stream decoder: 'fast' (CUDA-graphed FlashInfer PagedAttention), "
+        "'hf' (standard Hugging Face DynamicCache), or 'auto' (fast on CUDA+FlashInfer for Qwen3).",
+    )
+    parser.add_argument(
+        "--fast-slots",
+        type=int,
+        default=24,
+        help="Concurrent trajectory slots (3*K streams) for continuous-batching fast engine.",
+    )
     parser.add_argument("--handoff-chunk-size", type=int, default=64)
     parser.add_argument("--sync-check-interval", type=int, default=8)
     parser.add_argument("--backend", type=str, choices=["auto", "vllm", "hf"], default="auto")
@@ -286,121 +306,268 @@ def _run_three_stream_arm(
         tokenizer.pad_token = tokenizer.eos_token
     eos_ids = collect_eos_token_ids(tokenizer)
 
-    # Phase A: HF 3-stream guided prefix decoding
+    # Phase A: 3-stream guided prefix decoding (CUDA-graphed FlashInfer fast engine or HF fallback)
     if pending_prefix:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        torch_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-        logger.info(
-            "[%s] Phase A: HF 3-stream prefix decode on %d prompts (device=%s, dtype=%s, prompt_bs=%d)",
-            arm,
-            len(pending_prefix),
-            device,
-            torch_dtype,
-            args.hf_prompt_batch_size,
-        )
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model,
-            torch_dtype=torch_dtype,
-            trust_remote_code=True,
-        ).to(device)
-        model.eval()
-        eos_ids = collect_eos_token_ids(tokenizer, model)
+        use_fast = False
+        if args.three_stream_engine in ("auto", "fast") and is_fast_qwen3_available():
+            from transformers import AutoConfig
 
-        try:
-            for start in range(0, len(pending_prefix), args.hf_prompt_batch_size):
-                batch_probs = pending_prefix[start : start + args.hf_prompt_batch_size]
-                batch_seed = args.seed + train_index[batch_probs[0]["problem_id"]]
-                blind_ids_batch: list[list[int]] = []
-                true_ids_batch: list[list[int]] = []
-                wrong_ids_batch: list[list[int]] = []
-                w0_batch: list[float] = []
-                per_prob_blind_ids: list[list[int]] = []
-                per_prob_opens_think: list[bool] = []
-
-                for rec in batch_probs:
-                    blind_str = format_chat_prompt(
-                        tokenizer, rec["problem"], hint_answer=None, enable_thinking=True
-                    )
-                    true_str = format_chat_prompt(
-                        tokenizer,
-                        rec["problem"],
-                        hint_answer=rec["answer"],
-                        enable_thinking=True,
-                    )
-                    wrong_str = format_chat_prompt(
-                        tokenizer,
-                        rec["problem"],
-                        hint_answer=rec["modal_wrong_answer"],
-                        enable_thinking=True,
-                    )
-                    b_ids = tokenizer.encode(blind_str, add_special_tokens=False)
-                    t_ids = tokenizer.encode(true_str, add_special_tokens=False)
-                    w_ids = tokenizer.encode(wrong_str, add_special_tokens=False)
-                    per_prob_blind_ids.append(b_ids)
-                    per_prob_opens_think.append(prompt_ends_with_think(blind_str))
-
-                    for w0_val in w0_list:
-                        blind_ids_batch.append(b_ids)
-                        true_ids_batch.append(t_ids)
-                        wrong_ids_batch.append(w_ids)
-                        w0_batch.append(w0_val)
-
-                res = decode_three_stream_batch(
-                    model=model,
-                    blind_prompt_ids=blind_ids_batch,
-                    true_prompt_ids=true_ids_batch,
-                    wrong_prompt_ids=wrong_ids_batch,
-                    w0_values=w0_batch,
-                    pad_token_id=int(tokenizer.pad_token_id),
-                    eos_token_ids=eos_ids,
-                    calibrate_marginal=calibrate_marginal,
-                    handoff_w=args.handoff_w,
-                    max_guided_tokens=min(args.max_guided_tokens, args.max_tokens),
-                    sync_check_interval=args.sync_check_interval,
-                    seed=batch_seed,
+            cfg = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
+            if getattr(cfg, "model_type", None) == "qwen3":
+                use_fast = True
+            elif args.three_stream_engine == "fast":
+                raise RuntimeError(
+                    f"--three-stream-engine fast requires Qwen3, got model_type={getattr(cfg, 'model_type', None)!r}"
                 )
+        elif args.three_stream_engine == "fast":
+            raise RuntimeError(
+                "--three-stream-engine fast requested, but CUDA + flashinfer are unavailable."
+            )
 
-                out_rows: list[dict[str, Any]] = []
-                g_n = len(w0_list)
-                for p_i, rec in enumerate(batch_probs):
-                    trajs: list[dict[str, Any]] = []
+        if use_fast:
+            total_jobs = len(pending_prefix) * len(w0_list)
+            eff_slots = min(args.fast_slots, max(1, total_jobs))
+            max_guided = min(args.max_guided_tokens, args.max_tokens)
+            max_prompt_est = 2048
+            logger.info(
+                "[%s] Phase A (FAST): FlashInfer CUDA-graphed 3-stream decode on %d prompts (%d jobs, slots=%d)",
+                arm,
+                len(pending_prefix),
+                total_jobs,
+                eff_slots,
+            )
+
+            jobs: list[ThreeStreamJob] = []
+            prob_meta: dict[int, dict[str, Any]] = {}
+            job_to_prob: dict[int, tuple[int, int]] = {}
+            next_job_id = 0
+            max_seen_prompt = 0
+            for p_i, rec in enumerate(pending_prefix):
+                blind_str = format_chat_prompt(
+                    tokenizer, rec["problem"], hint_answer=None, enable_thinking=True
+                )
+                true_str = format_chat_prompt(
+                    tokenizer,
+                    rec["problem"],
+                    hint_answer=rec["answer"],
+                    enable_thinking=True,
+                )
+                wrong_str = format_chat_prompt(
+                    tokenizer,
+                    rec["problem"],
+                    hint_answer=rec["modal_wrong_answer"],
+                    enable_thinking=True,
+                )
+                b_ids = tokenizer.encode(blind_str, add_special_tokens=False)
+                t_ids = tokenizer.encode(true_str, add_special_tokens=False)
+                w_ids = tokenizer.encode(wrong_str, add_special_tokens=False)
+                max_seen_prompt = max(max_seen_prompt, len(b_ids), len(t_ids), len(w_ids))
+                prob_meta[p_i] = {
+                    "rec": rec,
+                    "blind_prompt_ids": b_ids,
+                    "prompt_opens_think": prompt_ends_with_think(blind_str),
+                    "completed": {},
+                }
+                for r_idx, w0_val in enumerate(w0_list):
+                    jobs.append(
+                        ThreeStreamJob(
+                            job_id=next_job_id,
+                            blind_prompt_ids=b_ids,
+                            true_prompt_ids=t_ids,
+                            wrong_prompt_ids=w_ids,
+                            w0=w0_val,
+                        )
+                    )
+                    job_to_prob[next_job_id] = (p_i, r_idx)
+                    next_job_id += 1
+
+            max_seq_needed = max_seen_prompt + max_guided + 32
+            if args.max_model_len is not None:
+                max_seq_needed = min(max_seq_needed, args.max_model_len)
+            else:
+                max_seq_needed = max(max_seq_needed, max_prompt_est + max_guided)
+
+            fast_engine = FastQwen3ThreeStreamEngine(
+                model_id=args.model,
+                max_slots=eff_slots,
+                max_seq_len=max_seq_needed,
+            )
+            finished_problems = 0
+            g_n = len(w0_list)
+
+            def _on_job_done(res: ThreeStreamJobResult) -> None:
+                nonlocal finished_problems
+                p_i, r_idx = job_to_prob[res.job_id]
+                meta = prob_meta[p_i]
+                meta["completed"][r_idx] = res
+                if len(meta["completed"]) == g_n:
+                    rec = meta["rec"]
+                    trajs = []
                     for j in range(g_n):
-                        flat = p_i * g_n + j
+                        rj: ThreeStreamJobResult = meta["completed"][j]
                         trajs.append(
                             {
                                 "rollout_idx": j,
-                                "w0": res.initial_w0[flat],
-                                "final_w": res.final_w[flat],
-                                "finished": res.finished[flat],
-                                "handed_off": res.handed_off[flat],
-                                "handoff_step": res.handoff_steps[flat],
-                                "valid_len": res.valid_lens[flat],
-                                "guided_token_ids": res.guided_token_ids[flat],
+                                "w0": rj.initial_w0,
+                                "final_w": rj.final_w,
+                                "finished": rj.finished,
+                                "handed_off": rj.handed_off,
+                                "handoff_step": rj.handoff_step,
+                                "valid_len": rj.valid_len,
+                                "guided_token_ids": rj.guided_token_ids,
                             }
                         )
-                    out_rows.append(
-                        {
-                            "arm": arm,
-                            "problem_id": rec["problem_id"],
-                            "problem": rec["problem"],
-                            "answer": rec["answer"],
-                            "modal_wrong_answer": rec["modal_wrong_answer"],
-                            "prompt_opens_think": per_prob_opens_think[p_i],
-                            "blind_prompt_ids": per_prob_blind_ids[p_i],
-                            "trajectories": trajs,
-                        }
+                    append_jsonl(
+                        prefix_path,
+                        [
+                            {
+                                "arm": arm,
+                                "problem_id": rec["problem_id"],
+                                "problem": rec["problem"],
+                                "answer": rec["answer"],
+                                "modal_wrong_answer": rec["modal_wrong_answer"],
+                                "prompt_opens_think": meta["prompt_opens_think"],
+                                "blind_prompt_ids": meta["blind_prompt_ids"],
+                                "trajectories": trajs,
+                            }
+                        ],
                     )
-                append_jsonl(prefix_path, out_rows)
-                logger.info(
-                    "[%s] HF guided prefixes %d..%d / %d",
-                    arm,
-                    start + 1,
-                    start + len(batch_probs),
-                    len(pending_prefix),
+                    finished_problems += 1
+                    logger.info(
+                        "[%s] Fast 3-stream prefixes completed %d / %d (%s)",
+                        arm,
+                        finished_problems,
+                        len(pending_prefix),
+                        rec["problem_id"],
+                    )
+
+            try:
+                fast_engine.run_jobs(
+                    jobs=jobs,
+                    eos_token_ids=eos_ids,
+                    calibrate_marginal=calibrate_marginal,
+                    handoff_w=args.handoff_w,
+                    max_guided_tokens=max_guided,
+                    seed=args.seed,
+                    on_job_complete=_on_job_done,
                 )
-        finally:
-            del model
-            cleanup_gpu_memory()
+            finally:
+                fast_engine.close()
+                cleanup_gpu_memory()
+        else:
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            torch_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+            logger.info(
+                "[%s] Phase A (HF): 3-stream prefix decode on %d prompts (device=%s, dtype=%s, prompt_bs=%d)",
+                arm,
+                len(pending_prefix),
+                device,
+                torch_dtype,
+                args.hf_prompt_batch_size,
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model,
+                torch_dtype=torch_dtype,
+                trust_remote_code=True,
+            ).to(device)
+            model.eval()
+            eos_ids = collect_eos_token_ids(tokenizer, model)
+
+            try:
+                for start in range(0, len(pending_prefix), args.hf_prompt_batch_size):
+                    batch_probs = pending_prefix[start : start + args.hf_prompt_batch_size]
+                    batch_seed = args.seed + train_index[batch_probs[0]["problem_id"]]
+                    blind_ids_batch: list[list[int]] = []
+                    true_ids_batch: list[list[int]] = []
+                    wrong_ids_batch: list[list[int]] = []
+                    w0_batch: list[float] = []
+                    per_prob_blind_ids: list[list[int]] = []
+                    per_prob_opens_think: list[bool] = []
+
+                    for rec in batch_probs:
+                        blind_str = format_chat_prompt(
+                            tokenizer, rec["problem"], hint_answer=None, enable_thinking=True
+                        )
+                        true_str = format_chat_prompt(
+                            tokenizer,
+                            rec["problem"],
+                            hint_answer=rec["answer"],
+                            enable_thinking=True,
+                        )
+                        wrong_str = format_chat_prompt(
+                            tokenizer,
+                            rec["problem"],
+                            hint_answer=rec["modal_wrong_answer"],
+                            enable_thinking=True,
+                        )
+                        b_ids = tokenizer.encode(blind_str, add_special_tokens=False)
+                        t_ids = tokenizer.encode(true_str, add_special_tokens=False)
+                        w_ids = tokenizer.encode(wrong_str, add_special_tokens=False)
+                        per_prob_blind_ids.append(b_ids)
+                        per_prob_opens_think.append(prompt_ends_with_think(blind_str))
+
+                        for w0_val in w0_list:
+                            blind_ids_batch.append(b_ids)
+                            true_ids_batch.append(t_ids)
+                            wrong_ids_batch.append(w_ids)
+                            w0_batch.append(w0_val)
+
+                    res = decode_three_stream_batch(
+                        model=model,
+                        blind_prompt_ids=blind_ids_batch,
+                        true_prompt_ids=true_ids_batch,
+                        wrong_prompt_ids=wrong_ids_batch,
+                        w0_values=w0_batch,
+                        pad_token_id=int(tokenizer.pad_token_id),
+                        eos_token_ids=eos_ids,
+                        calibrate_marginal=calibrate_marginal,
+                        handoff_w=args.handoff_w,
+                        max_guided_tokens=min(args.max_guided_tokens, args.max_tokens),
+                        sync_check_interval=args.sync_check_interval,
+                        seed=batch_seed,
+                    )
+
+                    out_rows: list[dict[str, Any]] = []
+                    g_n = len(w0_list)
+                    for p_i, rec in enumerate(batch_probs):
+                        trajs: list[dict[str, Any]] = []
+                        for j in range(g_n):
+                            flat = p_i * g_n + j
+                            trajs.append(
+                                {
+                                    "rollout_idx": j,
+                                    "w0": res.initial_w0[flat],
+                                    "final_w": res.final_w[flat],
+                                    "finished": res.finished[flat],
+                                    "handed_off": res.handed_off[flat],
+                                    "handoff_step": res.handoff_steps[flat],
+                                    "valid_len": res.valid_lens[flat],
+                                    "guided_token_ids": res.guided_token_ids[flat],
+                                }
+                            )
+                        out_rows.append(
+                            {
+                                "arm": arm,
+                                "problem_id": rec["problem_id"],
+                                "problem": rec["problem"],
+                                "answer": rec["answer"],
+                                "modal_wrong_answer": rec["modal_wrong_answer"],
+                                "prompt_opens_think": per_prob_opens_think[p_i],
+                                "blind_prompt_ids": per_prob_blind_ids[p_i],
+                                "trajectories": trajs,
+                            }
+                        )
+                    append_jsonl(prefix_path, out_rows)
+                    logger.info(
+                        "[%s] HF guided prefixes %d..%d / %d",
+                        arm,
+                        start + 1,
+                        start + len(batch_probs),
+                        len(pending_prefix),
+                    )
+            finally:
+                del model
+                cleanup_gpu_memory()
 
     # Phase B: Fast vLLM exact-token-ID suffix handoff (deduplicated & chunk-resumable)
     done_all = load_valid_arm_rows(all_path, train_by_id, args.num_rollouts)

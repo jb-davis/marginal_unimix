@@ -71,6 +71,7 @@ export HF_HUB_ENABLE_HF_TRANSFER=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export NCCL_ASYNC_ERROR_HANDLING=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 
 NUM_GPUS=$(python3 -c "import torch; print(torch.cuda.device_count())")
 echo "==> Model: ${MODEL} | GPUs: ${NUM_GPUS} | Mode: ${SMOKE_FLAG:-FULL} | LRs: ${LRS}"
