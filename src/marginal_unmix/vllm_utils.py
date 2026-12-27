@@ -105,6 +105,7 @@ class GenerationEngine:
                 "tensor_parallel_size": tensor_parallel_size,
                 "gpu_memory_utilization": gpu_memory_utilization,
                 "max_num_seqs": max_num_seqs,
+                "disable_log_stats": False,
                 "dtype": dtype,
                 "trust_remote_code": True,
                 "seed": seed,
