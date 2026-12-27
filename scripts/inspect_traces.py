@@ -60,14 +60,14 @@ def main() -> None:
         print("=== STAGE 01: Blind Mining ===")
         for k in [
             "model",
-            "total_pool",
+            "total_mined",
             "num_rollouts",
             "max_tokens",
             "total_k0",
-            "k0_rate",
-            "holdout_size",
-            "train_size",
-            "a_hat_sources",
+            "k0_fraction",
+            "eval_holdout_k0_count",
+            "train_k0_count",
+            "a_hat_source_counts",
         ]:
             if k in mine_stats:
                 print(f"  {k}: {mine_stats[k]}")
@@ -96,15 +96,16 @@ def main() -> None:
                 if ho_q
                 else "-"
             )
-            pivots = d.get("mean_pivot_counts_selected") or {}
-            tot_piv = sum(float(v) for v in pivots.values()) if pivots else 0.0
+            tot_piv = float(d.get("mean_pivot_total", 0.0))
+            ho_rate = d.get("handoff_rate")
+            ho_rate_str = f"{100.0 * float(ho_rate):>11.1f}%" if ho_rate is not None else f"{'-':>12}"
             print(
                 f"{arm:<20} "
-                f"{str(d.get('num_unlocked', 0)) + '/' + str(d.get('total_k0', 0)):>10} "
+                f"{str(d.get('num_unlocked', 0)) + '/' + str(d.get('num_problems', 0)):>10} "
                 f"{100.0 * float(d.get('unlock_pass_at_g', 0.0)):>7.1f}% "
-                f"{float(d.get('mean_think_tokens_selected', 0.0)):>10.1f} "
+                f"{float(d.get('mean_think_tokens', 0.0)):>10.1f} "
                 f"{tot_piv:>8.1f} "
-                f"{100.0 * float(d.get('handoff_rate', 0.0)):>11.1f}% "
+                f"{ho_rate_str} "
                 f"{ho_str:>18}"
             )
         sel_path = traces_dir / f"{arm}_selected.jsonl"
