@@ -497,9 +497,11 @@ class FastQwen3ThreeStreamEngine:
             self._prefill_workspace, kv_layout="NHD"
         )
 
-        # Fixed-address CUDA-graph buffers for decode step across `S = 3 * max_slots` streams
+        # Fixed-address CUDA-graph buffers for decode step across `S = 3 * max_slots` streams.
+        # Add `+ S + 64` headroom because empty/refilled slots append 1 dummy page each even when
+        # all `kv_pool.num_pages` real pages are allocated across active streams.
         S = self.num_streams
-        self._max_pages_buf = max(S * 4, self.kv_pool.num_pages)
+        self._max_pages_buf = max(S * 4, self.kv_pool.num_pages + S + 64)
         self._g_tokens = torch.zeros((S,), dtype=torch.long, device=self.device)
         self._g_pos_i64 = torch.zeros((S,), dtype=torch.long, device=self.device)
         self._g_kv_pos_i32 = torch.zeros((S,), dtype=torch.int32, device=self.device)
@@ -733,11 +735,15 @@ class FastQwen3ThreeStreamEngine:
         )
         w_vec = torch.full((K,), 0.1, dtype=torch.float32, device=self.device)
 
-        def _pages_needed_for_job(job: ThreeStreamJob) -> int:
+        def _prompt_pages_for_job(job: ThreeStreamJob) -> int:
             return sum(
                 (len(seq) + self.page_size - 1) // self.page_size
                 for seq in (job.blind_prompt_ids, job.true_prompt_ids, job.wrong_prompt_ids)
-            ) + 3 * 4  # headroom pages
+            )
+
+        # Keep an 8% KV-pool watermark before admitting new slots when other slots are active,
+        # preventing preemption ping-pong when many 16k trajectories are in flight.
+        admit_reserve_pages = max(256, int(0.08 * self.kv_pool.num_pages))
 
         def _refill_empty_slots() -> list[int]:
             """Prefill as many queued jobs as fit in empty slots & free KV pages."""
@@ -745,14 +751,20 @@ class FastQwen3ThreeStreamEngine:
             batch_seqs: list[list[int]] = []
             batch_slots: list[int] = []
             batch_jobs: list[ThreeStreamJob] = []
+            projected_free = self.kv_pool.num_free_pages
+            active_count = sum(1 for j in slot_job if j is not None)
 
             for s_idx in range(K):
                 if slot_job[s_idx] is not None or not queue:
                     continue
                 next_job = queue[0]
-                if self.kv_pool.num_free_pages < _pages_needed_for_job(next_job):
+                req_pages = _prompt_pages_for_job(next_job)
+                # Always allow at least 1 active slot; require reserve headroom for additional slots
+                reserve = admit_reserve_pages if (active_count + len(batch_slots)) > 0 else 12
+                if projected_free < req_pages + reserve:
                     break
                 queue.pop(0)
+                projected_free -= req_pages
                 batch_slots.append(s_idx)
                 batch_jobs.append(next_job)
                 batch_seqs.extend(
