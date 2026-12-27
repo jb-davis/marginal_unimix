@@ -98,6 +98,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     parser.add_argument("--max-model-len", type=int, default=None)
+    parser.add_argument("--max-num-seqs", type=int, default=64)
     parser.add_argument("--hf-batch-size", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overwrite", action="store_true")
@@ -195,6 +196,7 @@ def _run_naive_priv(
             tensor_parallel_size=args.tensor_parallel_size,
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=args.max_model_len,
+            max_num_seqs=args.max_num_seqs,
             seed=args.seed,
             hf_batch_size=args.hf_batch_size,
         )
@@ -592,6 +594,7 @@ def _run_three_stream_arm(
                     tensor_parallel_size=args.tensor_parallel_size,
                     gpu_memory_utilization=args.gpu_memory_utilization,
                     max_model_len=args.max_model_len,
+                    max_num_seqs=args.max_num_seqs,
                     seed=args.seed,
                     hf_batch_size=args.hf_batch_size,
                 )

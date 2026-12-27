@@ -70,6 +70,7 @@ class GenerationEngine:
         tensor_parallel_size: int = 1,
         gpu_memory_utilization: float = 0.90,
         max_model_len: int | None = None,
+        max_num_seqs: int = 64,
         dtype: str = "bfloat16",
         seed: int = 42,
         hf_batch_size: int = 4,
@@ -78,6 +79,7 @@ class GenerationEngine:
         self.seed = seed
         self.hf_batch_size = hf_batch_size
         self.max_model_len = max_model_len
+        self.max_num_seqs = max_num_seqs
 
         if backend == "auto":
             self.backend = "vllm" if is_vllm_available() else "hf"
@@ -102,6 +104,7 @@ class GenerationEngine:
                 "model": model_id,
                 "tensor_parallel_size": tensor_parallel_size,
                 "gpu_memory_utilization": gpu_memory_utilization,
+                "max_num_seqs": max_num_seqs,
                 "dtype": dtype,
                 "trust_remote_code": True,
                 "seed": seed,
