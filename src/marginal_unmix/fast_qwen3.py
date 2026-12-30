@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM
 
 from marginal_unmix.config import BISECTION_ITERS, HANDOFF_W, LOG_ODDS_CLAMP
-from marginal_unmix.unmix import unmix_sample_step
+from marginal_unmix.unmix import unmix_sample_step_with_stats
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +86,8 @@ class ThreeStreamJobResult:
     handoff_step: int | None
     initial_w0: float
     final_w: float
+    active_steps: int = 0
+    closed_think_in_engine: bool = False
 
 
 class PagedKVPool:
@@ -528,7 +530,9 @@ class FastQwen3ThreeStreamEngine:
             self._capture_decode_graph()
 
         self._unmix_fn = (
-            torch.compile(unmix_sample_step) if compile_unmix else unmix_sample_step
+            torch.compile(unmix_sample_step_with_stats)
+            if compile_unmix
+            else unmix_sample_step_with_stats
         )
 
     def _plan_decode(
@@ -682,30 +686,43 @@ class FastQwen3ThreeStreamEngine:
         calibrate_marginal: bool = True,
         handoff_w: float = HANDOFF_W,
         max_guided_tokens: int = 16384,
+        max_total_tokens: int | None = None,
         clamp_val: float = LOG_ODDS_CLAMP,
         num_bisection_iters: int = BISECTION_ITERS,
+        d_p_min: float = 0.0,
+        d_tau: float = 0.0,
+        w_update_gamma: float = 1.0,
+        w_max_in_think: float | None = None,
+        handoff_after_think: bool = False,
+        min_handoff_remaining: int = 256,
+        think_end_token_ids: Sequence[int] | None = None,
         seed: int | None = None,
         on_job_complete: Callable[[ThreeStreamJobResult], None] | None = None,
     ) -> list[ThreeStreamJobResult]:
         """Run all 3-stream jobs with continuous slot refill and CUDA-graphed decode."""
         eos_set = {int(x) for x in eos_token_ids}
+        think_end_list = [int(x) for x in (think_end_token_ids or [])]
+        think_end_len = len(think_end_list)
+        total_budget = int(max_guided_tokens if max_total_tokens is None else max_total_tokens)
         results_by_id: dict[int, ThreeStreamJobResult] = {}
         queue: list[ThreeStreamJob] = []
 
-        # Immediately emit jobs already above handoff_w or when max_guided_tokens <= 0
+        # Immediately emit jobs already above handoff_w (unless waiting for </think>) or budget <= 0
         for job in jobs:
             w0_f = float(job.w0)
-            if w0_f >= handoff_w or max_guided_tokens <= 0:
-                handed = w0_f >= handoff_w
+            pre_handed = (not handoff_after_think) and (w0_f >= handoff_w)
+            if pre_handed or max_guided_tokens <= 0:
                 res = ThreeStreamJobResult(
                     job_id=job.job_id,
                     guided_token_ids=[],
                     valid_len=0,
                     finished=False,
-                    handed_off=handed,
-                    handoff_step=(0 if handed else None),
+                    handed_off=pre_handed,
+                    handoff_step=(0 if pre_handed else None),
                     initial_w0=w0_f,
                     final_w=w0_f,
+                    active_steps=0,
+                    closed_think_in_engine=False,
                 )
                 results_by_id[job.job_id] = res
                 if on_job_complete is not None:
@@ -729,11 +746,14 @@ class FastQwen3ThreeStreamEngine:
         slot_pages: list[list[list[int]]] = [[[], [], []] for _ in range(K)]
         slot_seq_lens: list[list[int]] = [[0, 0, 0] for _ in range(K)]
         slot_tokens: list[list[int]] = [[] for _ in range(K)]
+        slot_active_steps: list[int] = [0] * K
+        slot_closed_think: list[bool] = [False] * K
 
         cur_logits = torch.zeros(
             (S, self.model.vocab_size), dtype=self.model.dtype, device=self.device
         )
         w_vec = torch.full((K,), 0.1, dtype=torch.float32, device=self.device)
+        in_think_vec = torch.ones((K,), dtype=torch.bool, device=self.device)
 
         def _prompt_pages_for_job(job: ThreeStreamJob) -> int:
             return sum(
@@ -793,10 +813,13 @@ class FastQwen3ThreeStreamEngine:
                     lens_all[base + 2],
                 ]
                 slot_tokens[s_idx] = []
+                slot_active_steps[s_idx] = 0
+                slot_closed_think[s_idx] = False
                 cur_logits[s_idx].copy_(logits_all[base])
                 cur_logits[K + s_idx].copy_(logits_all[base + 1])
                 cur_logits[2 * K + s_idx].copy_(logits_all[base + 2])
                 w_vec[s_idx] = float(job.w0)
+                in_think_vec[s_idx] = True
                 refilled.append(s_idx)
             return refilled
 
@@ -809,7 +832,7 @@ class FastQwen3ThreeStreamEngine:
             z_b = cur_logits[:K]
             z_t = cur_logits[K : 2 * K]
             z_w = cur_logits[2 * K : 3 * K]
-            v_sampled, w_next, _ = self._unmix_fn(
+            v_sampled, w_next, _, is_active = self._unmix_fn(
                 z_b,
                 z_t,
                 z_w,
@@ -818,11 +841,20 @@ class FastQwen3ThreeStreamEngine:
                 clamp_val=clamp_val,
                 num_iters=num_bisection_iters,
                 generator=generator,
+                d_p_min=d_p_min,
+                d_tau=d_tau,
+                w_update_gamma=w_update_gamma,
+                w_max_in_think=w_max_in_think,
+                in_think_mask=in_think_vec,
             )
 
-            # Single tiny host sync of K ints + K floats (~128 bytes) for immediate slot lifecycle & planning
+            # Keep w_vec updated purely on-device (single D2D copy; refilled slots overwrite in _refill_empty_slots)
+            w_vec.copy_(w_next)
+
+            # Single tiny host sync of K ints + K floats + K bools (~160 bytes)
             v_list = v_sampled.cpu().tolist()
             w_list = w_next.cpu().tolist()
+            active_list = is_active.cpu().tolist()
 
             continuing_slots: list[int] = []
             for s_idx in range(K):
@@ -832,15 +864,37 @@ class FastQwen3ThreeStreamEngine:
                 tok = int(v_list[s_idx])
                 wn = float(w_list[s_idx])
                 slot_tokens[s_idx].append(tok)
-                w_vec[s_idx] = wn
+                if active_list[s_idx]:
+                    slot_active_steps[s_idx] += 1
+
+                if (not slot_closed_think[s_idx]) and think_end_len > 0:
+                    if think_end_len == 1:
+                        if tok == think_end_list[0]:
+                            slot_closed_think[s_idx] = True
+                            in_think_vec[s_idx] = False
+                    elif (
+                        len(slot_tokens[s_idx]) >= think_end_len
+                        and slot_tokens[s_idx][-think_end_len:] == think_end_list
+                    ):
+                        slot_closed_think[s_idx] = True
+                        in_think_vec[s_idx] = False
 
                 vlen = len(slot_tokens[s_idx])
                 is_eos = tok in eos_set
-                is_handed = (not is_eos) and (wn >= handoff_w)
                 max_len_hit = (
                     vlen >= max_guided_tokens
                     or max(slot_seq_lens[s_idx]) + 1 >= self.max_seq_len
                 )
+                remaining_tokens = total_budget - vlen
+                if handoff_after_think:
+                    is_handed = (
+                        (not is_eos)
+                        and (not max_len_hit)
+                        and slot_closed_think[s_idx]
+                        and (remaining_tokens >= min_handoff_remaining)
+                    )
+                else:
+                    is_handed = (not is_eos) and (wn >= handoff_w)
 
                 if is_eos or is_handed or max_len_hit:
                     res = ThreeStreamJobResult(
@@ -852,6 +906,8 @@ class FastQwen3ThreeStreamEngine:
                         handoff_step=(vlen if is_handed else None),
                         initial_w0=float(job.w0),
                         final_w=wn,
+                        active_steps=slot_active_steps[s_idx],
+                        closed_think_in_engine=slot_closed_think[s_idx],
                     )
                     results_by_id[job.job_id] = res
                     # Immediately free KV pages for all 3 streams of this slot
@@ -861,6 +917,9 @@ class FastQwen3ThreeStreamEngine:
                         slot_seq_lens[s_idx][st] = 0
                     slot_job[s_idx] = None
                     slot_tokens[s_idx] = []
+                    slot_active_steps[s_idx] = 0
+                    slot_closed_think[s_idx] = False
+                    in_think_vec[s_idx] = True
                     if on_job_complete is not None:
                         on_job_complete(res)
                 else:
@@ -910,6 +969,9 @@ class FastQwen3ThreeStreamEngine:
                     slot_seq_lens[victim][st] = 0
                 slot_job[victim] = None
                 slot_tokens[victim] = []
+                slot_active_steps[victim] = 0
+                slot_closed_think[victim] = False
+                in_think_vec[victim] = True
                 cont_set.remove(victim)
                 continuing_slots.remove(victim)
                 if victim_job is not None:

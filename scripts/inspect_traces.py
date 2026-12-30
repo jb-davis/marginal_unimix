@@ -76,8 +76,8 @@ def main() -> None:
     # 2. Stage 02 arm comparison table
     print("=== STAGE 02: 3-Arm Trace Generation Comparison ===")
     header = (
-        f"{'Arm':<20} {'Unlocked':>10} {'Pass@G':>8} {'MeanThink':>10} "
-        f"{'Pivots':>8} {'HandoffRate':>12} {'HO p10/p50/p90':>18}"
+        f"{'Arm':<20} {'Unlocked':>9} {'Unambig':>9} {'Active%':>8} "
+        f"{'Closed%':>8} {'GoldThk%':>9} {'Leak%':>7} {'HO p10/p50/p90':>18}"
     )
     print(header)
     print("-" * len(header))
@@ -96,16 +96,27 @@ def main() -> None:
                 if ho_q
                 else "-"
             )
-            tot_piv = float(d.get("mean_pivot_total", 0.0))
-            ho_rate = d.get("handoff_rate")
-            ho_rate_str = f"{100.0 * float(ho_rate):>11.1f}%" if ho_rate is not None else f"{'-':>12}"
+            act = d.get("active_step_rate")
+            act_str = f"{100.0 * float(act):>7.1f}%" if act is not None else f"{'-':>8}"
+            cl = d.get("closed_think_rate")
+            cl_str = f"{100.0 * float(cl):>7.1f}%" if cl is not None else f"{'-':>8}"
+            gt = d.get("gold_in_think_rate")
+            gt_str = f"{100.0 * float(gt):>8.1f}%" if gt is not None else f"{'-':>9}"
+            lk = d.get("hint_leak_rate")
+            lk_str = f"{100.0 * float(lk):>6.1f}%" if lk is not None else f"{'-':>7}"
+            unambig_str = (
+                f"{d.get('num_unlocked_unambiguous')}/{d.get('num_problems_unambiguous')}"
+                if d.get("num_problems_unambiguous") is not None
+                else "-"
+            )
             print(
                 f"{arm:<20} "
-                f"{str(d.get('num_unlocked', 0)) + '/' + str(d.get('num_problems', 0)):>10} "
-                f"{100.0 * float(d.get('unlock_pass_at_g', 0.0)):>7.1f}% "
-                f"{float(d.get('mean_think_tokens', 0.0)):>10.1f} "
-                f"{tot_piv:>8.1f} "
-                f"{ho_rate_str} "
+                f"{str(d.get('num_unlocked', 0)) + '/' + str(d.get('num_problems', 0)):>9} "
+                f"{unambig_str:>9} "
+                f"{act_str} "
+                f"{cl_str} "
+                f"{gt_str} "
+                f"{lk_str} "
                 f"{ho_str:>18}"
             )
         sel_path = traces_dir / f"{arm}_selected.jsonl"

@@ -9,7 +9,7 @@ from typing import Any, Sequence
 import torch
 
 from marginal_unmix.config import BISECTION_ITERS, HANDOFF_W, LOG_ODDS_CLAMP
-from marginal_unmix.unmix import unmix_sample_step
+from marginal_unmix.unmix import unmix_sample_step_with_stats
 
 
 @dataclass
@@ -23,6 +23,8 @@ class ThreeStreamResult:
     handoff_steps: list[int | None]
     initial_w0: list[float]
     final_w: list[float]
+    active_steps: list[int] | None = None
+    closed_think_in_engine: list[bool] | None = None
 
 
 def supports_logits_to_keep(model: Any) -> bool:
@@ -113,8 +115,16 @@ def decode_three_stream_batch(
     calibrate_marginal: bool = True,
     handoff_w: float = HANDOFF_W,
     max_guided_tokens: int = 16384,
+    max_total_tokens: int | None = None,
     clamp_val: float = LOG_ODDS_CLAMP,
     num_bisection_iters: int = BISECTION_ITERS,
+    d_p_min: float = 0.0,
+    d_tau: float = 0.0,
+    w_update_gamma: float = 1.0,
+    w_max_in_think: float | None = None,
+    handoff_after_think: bool = False,
+    min_handoff_remaining: int = 256,
+    think_end_token_ids: Sequence[int] | None = None,
     sync_check_interval: int = 8,
     seed: int | None = None,
 ) -> ThreeStreamResult:
@@ -138,7 +148,7 @@ def decode_three_stream_batch(
         )
 
     init_w0 = [float(x) for x in w0_values]
-    init_handed = [w_val >= handoff_w for w_val in init_w0]
+    init_handed = [(not handoff_after_think) and (w_val >= handoff_w) for w_val in init_w0]
     init_hstep: list[int | None] = [0 if h else None for h in init_handed]
 
     if batch_size == 0 or max_guided_tokens <= 0:
@@ -150,6 +160,8 @@ def decode_three_stream_batch(
             handoff_steps=init_hstep,
             initial_w0=init_w0,
             final_w=list(init_w0),
+            active_steps=[0] * batch_size,
+            closed_think_in_engine=[False] * batch_size,
         )
 
     # Filter out trajectories already above handoff_w BEFORE prefill so they consume 0 KV cache
@@ -163,6 +175,8 @@ def decode_three_stream_batch(
             handoff_steps=init_hstep,
             initial_w0=init_w0,
             final_w=list(init_w0),
+            active_steps=[0] * batch_size,
+            closed_think_in_engine=[False] * batch_size,
         )
 
     device = next(model.parameters()).device
@@ -172,6 +186,14 @@ def decode_three_stream_batch(
         if eos_list
         else None
     )
+    think_end_list = [int(x) for x in (think_end_token_ids or [])]
+    think_end_len = len(think_end_list)
+    think_end_tensor = (
+        torch.tensor(think_end_list, dtype=torch.long, device=device)
+        if think_end_len > 0
+        else None
+    )
+    total_budget = int(max_guided_tokens if max_total_tokens is None else max_total_tokens)
     check_every = max(1, int(sync_check_interval))
 
     generator: torch.Generator | None = None
@@ -187,6 +209,8 @@ def decode_three_stream_batch(
         device=device,
     )
     valid_len_full = torch.zeros(batch_size, dtype=torch.long, device=device)
+    active_steps_full = torch.zeros(batch_size, dtype=torch.long, device=device)
+    closed_think_full = torch.zeros(batch_size, dtype=torch.bool, device=device)
     finished_full = torch.zeros(batch_size, dtype=torch.bool, device=device)
     handed_off_full = torch.tensor(init_handed, dtype=torch.bool, device=device)
     handoff_step_full = torch.tensor(
@@ -200,6 +224,7 @@ def decode_three_stream_batch(
     w_cur = final_w_full.index_select(0, orig_idx)
     finished_cur = torch.zeros(cur_a, dtype=torch.bool, device=device)
     handed_off_cur = torch.zeros(cur_a, dtype=torch.bool, device=device)
+    closed_think_cur = torch.zeros(cur_a, dtype=torch.bool, device=device)
 
     # Stack [blind (0..A-1), true (A..2A-1), wrong (2A..3A-1)]
     all_prompts = (
@@ -238,9 +263,10 @@ def decode_three_stream_batch(
 
     for step in range(max_guided_tokens):
         active = ~(finished_cur | handed_off_cur)
+        in_think_cur = ~closed_think_cur
 
         z_blind, z_true, z_wrong = last_logits.chunk(3, dim=0)
-        v_sampled, w_next, _ = unmix_sample_step(
+        v_sampled, w_next, _, step_is_active = unmix_sample_step_with_stats(
             z_blind=z_blind,
             z_true=z_true,
             z_wrong=z_wrong,
@@ -249,6 +275,11 @@ def decode_three_stream_batch(
             clamp_val=clamp_val,
             num_iters=num_bisection_iters,
             generator=generator,
+            d_p_min=d_p_min,
+            d_tau=d_tau,
+            w_update_gamma=w_update_gamma,
+            w_max_in_think=w_max_in_think,
+            in_think_mask=in_think_cur,
         )
 
         # Freeze posterior state & token append for inactive trajectories (pure device ops)
@@ -257,7 +288,19 @@ def decode_three_stream_batch(
 
         tokens_buf[orig_idx, step] = step_tok
         valid_len_full[orig_idx] = valid_len_full[orig_idx] + active.long()
+        active_steps_full[orig_idx] = active_steps_full[orig_idx] + (active & step_is_active).long()
         final_w_full[orig_idx] = w_cur
+
+        if think_end_tensor is not None:
+            if think_end_len == 1:
+                just_closed = active & (v_sampled == think_end_list[0])
+            elif step + 1 >= think_end_len:
+                window = tokens_buf[orig_idx, step + 1 - think_end_len : step + 1]
+                just_closed = active & (window == think_end_tensor.unsqueeze(0)).all(dim=-1)
+            else:
+                just_closed = torch.zeros(cur_a, dtype=torch.bool, device=device)
+            closed_think_cur = closed_think_cur | just_closed
+            closed_think_full[orig_idx] = closed_think_cur
 
         if eos_tensor is not None:
             is_eos = (v_sampled.unsqueeze(-1) == eos_tensor.unsqueeze(0)).any(dim=-1)
@@ -268,7 +311,14 @@ def decode_three_stream_batch(
         finished_cur = finished_cur | newly_finished
         finished_full[orig_idx] = finished_cur
 
-        newly_handed = active & (~is_eos) & (w_cur >= handoff_w)
+        remaining_tokens = total_budget - (step + 1)
+        if handoff_after_think:
+            if (step + 1 < max_guided_tokens) and (remaining_tokens >= min_handoff_remaining):
+                newly_handed = active & (~is_eos) & closed_think_cur
+            else:
+                newly_handed = torch.zeros(cur_a, dtype=torch.bool, device=device)
+        else:
+            newly_handed = active & (~is_eos) & (w_cur >= handoff_w)
         handed_off_cur = handed_off_cur | newly_handed
         handed_off_full[orig_idx] = handed_off_cur
         handoff_step_full[orig_idx] = torch.where(
@@ -297,6 +347,7 @@ def decode_three_stream_batch(
                 w_cur = w_cur.index_select(0, keep_a)
                 finished_cur = finished_cur.index_select(0, keep_a)
                 handed_off_cur = handed_off_cur.index_select(0, keep_a)
+                closed_think_cur = closed_think_cur.index_select(0, keep_a)
                 orig_idx = orig_idx.index_select(0, keep_a)
                 cur_a = n_keep
 
@@ -317,6 +368,8 @@ def decode_three_stream_batch(
 
     # Single D2H transfer at end of batch
     valid_lens_list = valid_len_full.cpu().tolist()
+    active_steps_list = active_steps_full.cpu().tolist()
+    closed_think_list = closed_think_full.cpu().tolist()
     max_valid = max(valid_lens_list) if valid_lens_list else 0
     tok_matrix = (
         tokens_buf[:, :max_valid].cpu().tolist()
@@ -341,4 +394,6 @@ def decode_three_stream_batch(
         handoff_steps=handoff_steps,
         initial_w0=init_w0,
         final_w=[float(x) for x in final_w_list],
+        active_steps=[int(x) for x in active_steps_list],
+        closed_think_in_engine=[bool(x) for x in closed_think_list],
     )

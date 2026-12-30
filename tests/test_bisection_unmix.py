@@ -9,9 +9,11 @@ from marginal_unmix.config import W0_GRID
 from marginal_unmix.unmix import (
     compute_log_odds,
     compute_unmixed_distribution,
+    filter_log_odds,
     logit_clamped,
     solve_calibration_c,
     unmix_sample_step,
+    unmix_sample_step_with_stats,
 )
 
 
@@ -180,3 +182,176 @@ def test_zero_item_syncs_and_exact_posterior_update(monkeypatch: pytest.MonkeyPa
     expected_w_next = torch.sigmoid(d.gather(-1, v_sampled.unsqueeze(-1)).squeeze(-1) + c)
     assert v_sampled.shape == (8,)
     assert torch.allclose(w_next, expected_w_next, atol=1e-6)
+
+
+def test_masked_centered_softshrink_preserves_rare_insight_and_blocks_coinflip() -> None:
+    """Fix #1: Rare insight token (p=0.005, d=+3.5) stays active; 50/50 +/-0.35 jitter shrinks to 0."""
+    vocab = 16
+
+    # Row 0: Rare insight token at idx 1 (p=0.005, d=+3.5, 0 elsewhere) -> std_p(d)=0.247,
+    # MUST survive masked+centered softshrink (d_p_min=2e-4, d_tau=0.5) and be boosted.
+    p0 = torch.full((vocab,), (1.0 - 0.005) / (vocab - 1), dtype=torch.float32)
+    p0[1] = 0.005
+    d0 = torch.zeros((vocab,), dtype=torch.float32)
+    d0[1] = 3.5
+
+    # Row 1: 50/50 "Therefore"/"Thus" coin-flip with +/-0.35 jitter -> MUST shrink to all-zero,
+    # skip tilting (q == p), and preserve bit-exact w_next == w.
+    p1 = torch.zeros((vocab,), dtype=torch.float32)
+    p1[0] = 0.5
+    p1[1] = 0.5
+    d1 = torch.zeros((vocab,), dtype=torch.float32)
+    d1[0] = 0.35
+    d1[1] = -0.35
+
+    # Row 2: Ultra-rare hint-leak token (p=5e-5 < 2e-4) with massive d=+40 -> MUST be masked to 0!
+    p2 = torch.zeros((vocab,), dtype=torch.float32)
+    p2[0] = 1.0 - 5e-5
+    p2[2] = 5e-5
+    d2 = torch.zeros((vocab,), dtype=torch.float32)
+    d2[2] = 40.0
+
+    p = torch.stack([p0, p1, p2], dim=0)
+    d = torch.stack([d0, d1, d2], dim=0)
+    d_tilde, is_active = filter_log_odds(p, d, d_p_min=2e-4, d_tau=0.5)
+
+    # Row 0 active with strong positive d_tilde on insight token 1
+    assert bool(is_active[0].item()) is True
+    assert d_tilde[0, 1].item() > 2.9
+    # Row 1 completely inactive (all zeros)
+    assert bool(is_active[1].item()) is False
+    assert torch.all(d_tilde[1] == 0.0)
+    # Row 2 completely inactive (hint-leak token masked out!)
+    assert bool(is_active[2].item()) is False
+    assert d_tilde[2, 2].item() == 0.0
+
+    # End-to-end unmix_sample_step_with_stats check
+    z_b = torch.log(p.clamp_min(1e-30))
+    z_w = torch.zeros_like(z_b)
+    z_t = d.clone()
+    w = torch.tensor([1e-3, 0.1234567, 1e-5], dtype=torch.float32)
+
+    q, d_out, c, = compute_unmixed_distribution(
+        z_b, z_t, z_w, w, calibrate_marginal=True, d_p_min=2e-4, d_tau=0.5
+    )
+    # Row 0: insight token boosted dramatically above p0[1]=0.005
+    assert q[0, 1].item() > 10.0 * p0[1].item()
+    # Row 1 & Row 2: exact q == p (zero distortion, zero hint-leak boost even at w0=1e-5!)
+    assert torch.equal(q[1], torch.softmax(z_b[1], dim=-1))
+    assert torch.equal(q[2], torch.softmax(z_b[2], dim=-1))
+
+    gen = torch.Generator().manual_seed(7)
+    v_s, w_next, _, act = unmix_sample_step_with_stats(
+        z_b,
+        z_t,
+        z_w,
+        w,
+        calibrate_marginal=True,
+        generator=gen,
+        d_p_min=2e-4,
+        d_tau=0.5,
+        w_update_gamma=0.2,
+        w_max_in_think=0.5,
+    )
+    assert act.tolist() == [True, False, False]
+    # Bit-exact w preservation on inactive rows!
+    assert w_next[1].item() == w[1].item()
+    assert w_next[2].item() == w[2].item()
+
+
+def test_top_tok_fallback_and_bisection_invariant_under_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When all tokens have p < d_p_min, top_tok keeps mask non-empty; bisection invariant holds with 0 syncs."""
+    vocab = 10000
+    # Flat distribution where max p = 1.05e-4 < 2e-4
+    z_b = torch.zeros((2, vocab), dtype=torch.float32)
+    z_b[0, 42] = 0.05
+    z_b[1, 0] = 5.0
+    z_b[1, 1] = 3.0
+    z_t = torch.zeros((2, vocab), dtype=torch.float32)
+    z_w = torch.zeros((2, vocab), dtype=torch.float32)
+    z_t[0, 42] = 10.0  # only top_tok is in mask -> centered diff = 0 -> inactive cleanly (no NaN!)
+    z_t[1, 1] = 20.0   # in-mask spike -> active
+    w = torch.tensor([1e-3, 1e-4], dtype=torch.float32)
+
+    def _forbid_item(self: torch.Tensor) -> None:
+        raise AssertionError("CPU-GPU sync via Tensor.item() forbidden!")
+
+    monkeypatch.setattr(torch.Tensor, "item", _forbid_item)
+    q, d_tilde, c = compute_unmixed_distribution(
+        z_b, z_t, z_w, w, calibrate_marginal=True, d_p_min=2e-4, d_tau=0.5
+    )
+    monkeypatch.undo()
+
+    assert torch.isfinite(q).all() and torch.isfinite(d_tilde).all() and torch.isfinite(c).all()
+    p = torch.softmax(z_b, dim=-1)
+    # Row 1 active: exact bisection invariant holds on d_tilde
+    mass_1 = torch.sum(p[1] * torch.sigmoid(d_tilde[1] + c[1])).item()
+    assert abs(mass_1 - w[1].item()) < 1e-5
+
+
+def test_w_update_gamma_cap_and_constant_w_modes() -> None:
+    """Fix #2: verify gamma=0.2 logit damping, w_max_in_think=0.5 cap, cap lift after </think>, and gamma=0.0."""
+    vocab = 8
+    z_b = torch.zeros((3, vocab), dtype=torch.float32)  # uniform p=0.125 >= 2e-4
+    z_w = torch.zeros((3, vocab), dtype=torch.float32)
+    z_t = torch.zeros((3, vocab), dtype=torch.float32)
+    # Huge spike on token 0 so v_sampled is deterministically 0 and logit_w_star >> 0
+    # (keep p[0]=0.125 < w=0.45 so calibrated sigmoid(d_0 + c) approaches 1.0)
+    z_t[:, 0] = 25.0
+
+    # Row 0: in_think=True, small w=0.01 -> damped by gamma=0.2 (doesn't slam straight to 0.5)
+    # Row 1: in_think=True, higher w=0.45 -> damped update exceeds 0.5, clamped to w_max_in_think=0.5
+    # Row 2: in_think=False (after </think>) -> cap lifted & undamped, rises well above 0.5
+    w = torch.tensor([0.01, 0.45, 0.45], dtype=torch.float32)
+    in_think = torch.tensor([True, True, False], dtype=torch.bool)
+
+    q, d_tilde, c = compute_unmixed_distribution(
+        z_b, z_t, z_w, w, calibrate_marginal=True, d_p_min=2e-4, d_tau=0.5
+    )
+    gen = torch.Generator().manual_seed(42)
+    v_s, w_next, c_out, is_act = unmix_sample_step_with_stats(
+        z_b,
+        z_t,
+        z_w,
+        w,
+        calibrate_marginal=True,
+        generator=gen,
+        d_p_min=2e-4,
+        d_tau=0.5,
+        w_update_gamma=0.2,
+        w_max_in_think=0.5,
+        in_think_mask=in_think,
+    )
+    assert is_act.all().item()
+    assert torch.all(v_s == 0)
+
+    # Row 0: verify exact logit-damped formula
+    d_0 = d_tilde[0, 0]
+    exp_logit_0 = 0.8 * logit_clamped(w[0]) + 0.2 * (d_0 + c_out[0])
+    exp_w0 = min(torch.sigmoid(exp_logit_0).item(), 0.5)
+    assert abs(w_next[0].item() - exp_w0) < 1e-6
+
+    # Row 1: clamped at w_max_in_think=0.5
+    assert abs(w_next[1].item() - 0.5) < 1e-6
+
+    # Row 2: in_think=False -> cap lifted, rises well above 0.5
+    assert w_next[2].item() > 0.9
+
+    # Constant-w mode (Ablation C: gamma=0.0) keeps w bit-exact
+    _, w_const, _, _ = unmix_sample_step_with_stats(
+        z_b,
+        z_t,
+        z_w,
+        w,
+        calibrate_marginal=True,
+        generator=torch.Generator().manual_seed(42),
+        d_p_min=2e-4,
+        d_tau=0.5,
+        w_update_gamma=0.0,
+        w_max_in_think=0.5,
+        in_think_mask=in_think,
+    )
+    assert torch.equal(w_const, w)
+

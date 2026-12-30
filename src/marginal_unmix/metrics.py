@@ -15,6 +15,30 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 _PIVOT_RE = re.compile(r"\b(wait|alternatively)\b", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_EXPLICIT_HINT_LEAK_RE = re.compile(
+    r"(internal verification|verification target|target answer|"
+    r"answer is supposed to be\s*(?:\\boxed\{)?-?\d|"
+    r"given that the answer is\s*(?:\\boxed\{)?-?\d|"
+    r"the target is\s*(?:\\boxed\{)?-?\d)",
+    re.IGNORECASE,
+)
+
+
+def has_explicit_hint_leak(text: str) -> bool:
+    """Return True if a trace explicitly references the hidden verification target."""
+    return bool(_EXPLICIT_HINT_LEAK_RE.search(text or ""))
+
+
+def has_gold_in_think(trace: str, gold_answer: str) -> bool:
+    """Return True if `gold_answer` appears as a standalone number inside `<think>`."""
+    gold = str(gold_answer or "").strip()
+    if not gold:
+        return False
+    think_inner = extract_think_inner(trace)
+    if not think_inner:
+        return False
+    pat = re.compile(rf"(?<!\d){re.escape(gold)}(?!\d)")
+    return bool(pat.search(think_inner))
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -54,11 +78,25 @@ def compute_generation_diagnostics(
     problem_records: Sequence[dict[str, Any]],
     selected_records: Sequence[dict[str, Any]],
     tokenizer: Any | None = None,
+    exclude_problem_ids: Sequence[str] = ("dapo_00053",),
 ) -> dict[str, Any]:
     """Compute rich Stage 02 diagnostics per experimental arm."""
     n_problems = len(problem_records)
     n_unlocked = len(selected_records)
     unlock_rate = (n_unlocked / n_problems) if n_problems > 0 else 0.0
+
+    exclude_set = {str(x).strip() for x in exclude_problem_ids if str(x).strip()}
+    selected_ids = {str(s.get("problem_id", "")) for s in selected_records}
+    unambig_problems = [
+        rec for rec in problem_records if str(rec.get("problem_id", "")) not in exclude_set
+    ]
+    n_problems_unambig = len(unambig_problems)
+    n_unlocked_unambig = sum(
+        1 for rec in unambig_problems if str(rec.get("problem_id", "")) in selected_ids
+    )
+    unlock_rate_unambig = (
+        (n_unlocked_unambig / n_problems_unambig) if n_problems_unambig > 0 else 0.0
+    )
 
     think_token_lens: list[int] = []
     pivot_wait: list[int] = []
@@ -67,14 +105,58 @@ def compute_generation_diagnostics(
     handoff_steps: list[int] = []
     w0_hist: Counter[str] = Counter()
 
+    total_rollouts = 0
+    closed_think_rollouts = 0
+    handed_off_rollouts = 0
+    hint_leak_rollouts = 0
+    gold_in_think_rollouts = 0
+    gold_in_think_problems = 0
+    gold_in_think_md_rollouts = 0
+    md_rollouts_total = 0
+    total_active_steps = 0
+    total_guided_steps = 0
+    has_active_step_field = False
+
     for rec in problem_records:
+        gold = str(rec.get("answer", "")).strip()
+        is_multidigit = len(gold.lstrip("-")) >= 2
+        prob_had_gold_in_think = False
         for r in rec.get("rollouts", []):
+            total_rollouts += 1
+            if r.get("closed_think"):
+                closed_think_rollouts += 1
+            if r.get("handed_off"):
+                handed_off_rollouts += 1
             hs = r.get("handoff_step")
             if hs is not None:
                 handoff_steps.append(int(hs))
 
+            trace = r.get("assistant_trace", "")
+            if has_explicit_hint_leak(trace):
+                hint_leak_rollouts += 1
+
+            hit_gold = has_gold_in_think(trace, gold)
+            if hit_gold:
+                gold_in_think_rollouts += 1
+                prob_had_gold_in_think = True
+            if is_multidigit:
+                md_rollouts_total += 1
+                if hit_gold:
+                    gold_in_think_md_rollouts += 1
+
+            if r.get("active_steps") is not None and r.get("guided_len") is not None:
+                has_active_step_field = True
+                total_active_steps += int(r["active_steps"])
+                total_guided_steps += int(r["guided_len"])
+
+        if prob_had_gold_in_think:
+            gold_in_think_problems += 1
+
+    hint_leak_selected = 0
     for sel in selected_records:
         trace = sel.get("assistant_trace", "")
+        if has_explicit_hint_leak(trace):
+            hint_leak_selected += 1
         think_text = extract_think_inner(trace)
         if tokenizer is not None:
             t_len = len(tokenizer.encode(think_text, add_special_tokens=False))
@@ -99,10 +181,41 @@ def compute_generation_diagnostics(
         handoff_quantiles["mean"] = float(arr.mean())
         handoff_quantiles["count"] = int(len(handoff_steps))
 
+    active_step_rate: float | None = None
+    if has_active_step_field and total_guided_steps > 0:
+        active_step_rate = total_active_steps / total_guided_steps
+
     return {
         "num_problems": n_problems,
         "num_unlocked": n_unlocked,
         "unlock_pass_at_g": unlock_rate,
+        "num_problems_unambiguous": n_problems_unambig,
+        "num_unlocked_unambiguous": n_unlocked_unambig,
+        "unlock_pass_at_g_unambiguous": unlock_rate_unambig,
+        "excluded_problem_ids": sorted(exclude_set),
+        "total_rollouts": total_rollouts,
+        "closed_think_rate": (
+            closed_think_rollouts / total_rollouts if total_rollouts > 0 else 0.0
+        ),
+        "handoff_rate": (
+            handed_off_rollouts / total_rollouts if total_rollouts > 0 else 0.0
+        ),
+        "active_step_rate": active_step_rate,
+        "gold_in_think_rate": (
+            gold_in_think_rollouts / total_rollouts if total_rollouts > 0 else 0.0
+        ),
+        "gold_in_think_problem_rate": (
+            gold_in_think_problems / n_problems if n_problems > 0 else 0.0
+        ),
+        "gold_in_think_multidigit_rate": (
+            gold_in_think_md_rollouts / md_rollouts_total if md_rollouts_total > 0 else 0.0
+        ),
+        "hint_leak_rate": (
+            hint_leak_rollouts / total_rollouts if total_rollouts > 0 else 0.0
+        ),
+        "hint_leak_rate_selected": (
+            hint_leak_selected / n_unlocked if n_unlocked > 0 else 0.0
+        ),
         "mean_think_tokens": float(np.mean(think_token_lens)) if think_token_lens else 0.0,
         "mean_pivot_wait": float(np.mean(pivot_wait)) if pivot_wait else 0.0,
         "mean_pivot_alternatively": float(np.mean(pivot_alt)) if pivot_alt else 0.0,

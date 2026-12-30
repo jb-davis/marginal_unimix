@@ -350,3 +350,199 @@ def test_three_stream_multi_compaction_logit_parity() -> None:
             assert (
                 max_diff < 1e-5
             ), f"Compaction logit drift on step {step_idx} ({name}): max_diff={max_diff:.3e}"
+
+
+@torch.inference_mode()
+def test_handoff_after_think_suppresses_early_handoff_and_triggers_on_close() -> None:
+    """Verify --handoff-after-think suppresses inside-<think> handoff, hands off on </think> when >=256 remain, and finishes in-engine when <256 remain."""
+    model = _make_tiny_qwen3(seed=31)
+    THINK_END_ID = 77
+    EOS_ID = 1
+
+    # Trajectory 0: spikes d on token 10 at step 0, emits </think>=77 at step 2
+    step_counter = {"n": 0}
+    orig_forward = model.forward
+
+    def _scripted_forward(*args, **kwargs):
+        out = orig_forward(*args, **kwargs)
+        step = step_counter["n"]
+        step_counter["n"] += 1
+        bs3 = int(kwargs["input_ids"].shape[0])
+        a = bs3 // 3
+        logits = torch.full_like(out.logits, -50.0)
+        if step < 2:
+            # Blind prefers tok 10 & 11; true strongly prefers 10 -> huge d spike inside <think>
+            logits[:a, -1, 10] = 0.0
+            logits[:a, -1, 11] = 0.0
+            logits[a : 2 * a, -1, 10] = 20.0
+            logits[a : 2 * a, -1, 11] = 0.0
+            logits[2 * a :, -1, 10] = 0.0
+            logits[2 * a :, -1, 11] = 20.0
+        elif step == 2:
+            # Emit </think> deterministically
+            logits[:, -1, THINK_END_ID] = 20.0
+        else:
+            # After </think>, spike d on token 12 so cap lift can push w > 0.5
+            logits[:a, -1, 12] = 0.0
+            logits[:a, -1, 13] = 0.0
+            logits[a : 2 * a, -1, 12] = 20.0
+            logits[a : 2 * a, -1, 13] = 0.0
+            logits[2 * a :, -1, 12] = 0.0
+            logits[2 * a :, -1, 13] = 20.0
+        out.logits = logits
+        return out
+
+    model.forward = _scripted_forward  # type: ignore[method-assign]
+
+    # Case 1: max_total_tokens=1000 (>=256 remain after step 3) -> immediate handoff at step 3!
+    res_ho = decode_three_stream_batch(
+        model=model,
+        blind_prompt_ids=[[5, 6, 7]],
+        true_prompt_ids=[[5, 6, 7, 20]],
+        wrong_prompt_ids=[[5, 6, 7, 30]],
+        w0_values=[0.4],
+        pad_token_id=0,
+        eos_token_ids=[EOS_ID],
+        calibrate_marginal=True,
+        handoff_w=0.995,
+        max_guided_tokens=8,
+        max_total_tokens=1000,
+        d_p_min=2e-4,
+        d_tau=0.5,
+        w_update_gamma=0.2,
+        w_max_in_think=0.5,
+        handoff_after_think=True,
+        min_handoff_remaining=256,
+        think_end_token_ids=[THINK_END_ID],
+        sync_check_interval=1,
+        seed=12,
+    )
+    assert res_ho.handed_off == [True]
+    assert res_ho.handoff_steps == [3]
+    assert res_ho.valid_lens == [3]
+    assert res_ho.guided_token_ids[0][-1] == THINK_END_ID
+    assert res_ho.final_w[0] <= 0.5 + 1e-6
+    assert res_ho.closed_think_in_engine == [True]
+    assert res_ho.active_steps == [2]  # steps 0 & 1 active, step 2 deterministic (all d_tilde==0)
+
+    # Case 2: max_total_tokens=6 (<256 remain after </think>) -> stays in-engine, lifts w_max_in_think cap!
+    step_counter["n"] = 0
+    res_stay = decode_three_stream_batch(
+        model=model,
+        blind_prompt_ids=[[5, 6, 7]],
+        true_prompt_ids=[[5, 6, 7, 20]],
+        wrong_prompt_ids=[[5, 6, 7, 30]],
+        w0_values=[0.4],
+        pad_token_id=0,
+        eos_token_ids=[EOS_ID],
+        calibrate_marginal=True,
+        handoff_w=0.995,
+        max_guided_tokens=6,
+        max_total_tokens=6,
+        d_p_min=2e-4,
+        d_tau=0.5,
+        w_update_gamma=0.2,
+        w_max_in_think=0.5,
+        handoff_after_think=True,
+        min_handoff_remaining=256,
+        think_end_token_ids=[THINK_END_ID],
+        sync_check_interval=1,
+        seed=12,
+    )
+    assert res_stay.handed_off == [False]
+    assert res_stay.valid_lens == [6]
+    assert res_stay.closed_think_in_engine == [True]
+    # After step 2 (</think>), steps 3..5 lift the 0.5 cap and let w rise above 0.5!
+    assert res_stay.final_w[0] > 0.9
+
+
+def test_generation_diagnostics_new_ablation_metrics() -> None:
+    """Verify active_step_rate, gold_in_think_rate, closed_think_rate, hint_leak_rate, and unambiguous pass@G."""
+    from marginal_unmix.metrics import compute_generation_diagnostics, has_explicit_hint_leak
+
+    assert has_explicit_hint_leak("Wait, the internal verification target is 96.") is True
+    assert has_explicit_hint_leak("The answer is supposed to be 45, let's check.") is True
+    assert has_explicit_hint_leak("The answer is supposed to be a single digit.") is False
+    assert has_explicit_hint_leak("Angle APQ is supposed to be 140 degrees.") is False
+
+    problem_records = [
+        {
+            "problem_id": "dapo_00009",
+            "answer": "45",
+            "rollouts": [
+                {
+                    "rollout_idx": 0,
+                    "w0": 0.1,
+                    "handed_off": True,
+                    "handoff_step": 100,
+                    "guided_len": 100,
+                    "active_steps": 25,
+                    "closed_think": True,
+                    "correct": True,
+                    "assistant_trace": "<think>We find n=45 works.</think>\n\\boxed{45}",
+                },
+                {
+                    "rollout_idx": 1,
+                    "w0": 0.01,
+                    "handed_off": False,
+                    "handoff_step": None,
+                    "guided_len": 200,
+                    "active_steps": 50,
+                    "closed_think": False,
+                    "correct": False,
+                    "assistant_trace": "<think>Still searching around n=99.</think>",
+                },
+            ],
+        },
+        {
+            "problem_id": "dapo_00053",
+            "answer": "96",
+            "rollouts": [
+                {
+                    "rollout_idx": 0,
+                    "w0": 0.1,
+                    "handed_off": True,
+                    "handoff_step": 50,
+                    "guided_len": 50,
+                    "active_steps": 10,
+                    "closed_think": True,
+                    "correct": False,
+                    "assistant_trace": "<think>The target answer is 96, wait volume is 12.</think>\n\\boxed{12}",
+                },
+                {
+                    "rollout_idx": 1,
+                    "w0": 0.01,
+                    "handed_off": False,
+                    "handoff_step": None,
+                    "guided_len": 50,
+                    "active_steps": 15,
+                    "closed_think": True,
+                    "correct": False,
+                    "assistant_trace": "<think>Volume is 12.</think>\n\\boxed{12}",
+                },
+            ],
+        },
+    ]
+    selected_records = [
+        {
+            "problem_id": "dapo_00009",
+            "w0": 0.1,
+            "assistant_trace": "<think>We find n=45 works.</think>\n\\boxed{45}",
+        }
+    ]
+    diag = compute_generation_diagnostics(
+        problem_records, selected_records, exclude_problem_ids=("dapo_00053",)
+    )
+    assert diag["num_problems"] == 2
+    assert diag["num_unlocked"] == 1
+    assert abs(diag["unlock_pass_at_g"] - 0.5) < 1e-9
+    assert diag["num_problems_unambiguous"] == 1
+    assert diag["num_unlocked_unambiguous"] == 1
+    assert abs(diag["unlock_pass_at_g_unambiguous"] - 1.0) < 1e-9
+    # active_steps = (25+50+10+15)=100 over guided_len=(100+200+50+50)=400 -> 0.25
+    assert abs(diag["active_step_rate"] - 0.25) < 1e-9
+    assert abs(diag["closed_think_rate"] - 0.75) < 1e-9
+    assert abs(diag["gold_in_think_rate"] - 0.5) < 1e-9
+    assert abs(diag["hint_leak_rate"] - 0.25) < 1e-9
+    assert abs(diag["hint_leak_rate_selected"] - 0.0) < 1e-9
+

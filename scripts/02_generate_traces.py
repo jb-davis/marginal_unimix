@@ -77,6 +77,47 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--max-guided-tokens", type=int, default=None)
     parser.add_argument("--handoff-w", type=float, default=HANDOFF_W)
+    parser.add_argument(
+        "--d-p-min",
+        type=float,
+        default=0.0,
+        help="Minimum blind probability p(v) for log-odds support mask (e.g. 2e-4). 0 disables.",
+    )
+    parser.add_argument(
+        "--d-tau",
+        type=float,
+        default=0.0,
+        help="Softshrink threshold lambda applied to masked centered log-odds d (e.g. 0.5). 0 disables.",
+    )
+    parser.add_argument(
+        "--w-update-gamma",
+        type=float,
+        default=1.0,
+        help="Logit-space damping factor for posterior update inside <think> (1.0=exact, 0.2=damped, 0.0=constant w).",
+    )
+    parser.add_argument(
+        "--w-max-in-think",
+        type=float,
+        default=None,
+        help="Maximum posterior cap w_max while inside <think> (e.g. 0.5). Lifted once </think> is emitted.",
+    )
+    parser.add_argument(
+        "--handoff-after-think",
+        action="store_true",
+        help="Suppress handoff inside <think>; hand off immediately to vLLM once </think> is emitted (unless <min-handoff-remaining tokens remain).",
+    )
+    parser.add_argument(
+        "--min-handoff-remaining",
+        type=int,
+        default=256,
+        help="Minimum remaining tokens after </think> required to hand off to vLLM (otherwise finish in-engine).",
+    )
+    parser.add_argument(
+        "--exclude-problem-ids",
+        type=str,
+        default="dapo_00053",
+        help="Comma-separated problem IDs excluded for unambiguous unlock_pass@G reporting.",
+    )
     parser.add_argument("--hf-prompt-batch-size", type=int, default=1)
     parser.add_argument(
         "--three-stream-engine",
@@ -278,6 +319,7 @@ def _run_naive_priv(
         seed=args.seed,
         train_by_id=train_by_id,
         num_rollouts=args.num_rollouts,
+        args=args,
     )
 
 
@@ -310,6 +352,7 @@ def _run_three_stream_arm(
 
     # Phase A: 3-stream guided prefix decoding (CUDA-graphed FlashInfer fast engine or HF fallback)
     if pending_prefix:
+        think_end_ids = tokenizer.encode("</think>", add_special_tokens=False)
         use_fast = False
         if args.three_stream_engine in ("auto", "fast") and is_fast_qwen3_available():
             from transformers import AutoConfig
@@ -416,6 +459,8 @@ def _run_three_stream_arm(
                                 "handed_off": rj.handed_off,
                                 "handoff_step": rj.handoff_step,
                                 "valid_len": rj.valid_len,
+                                "active_steps": rj.active_steps,
+                                "closed_think_in_engine": rj.closed_think_in_engine,
                                 "guided_token_ids": rj.guided_token_ids,
                             }
                         )
@@ -450,6 +495,14 @@ def _run_three_stream_arm(
                     calibrate_marginal=calibrate_marginal,
                     handoff_w=args.handoff_w,
                     max_guided_tokens=max_guided,
+                    max_total_tokens=args.max_tokens,
+                    d_p_min=args.d_p_min,
+                    d_tau=args.d_tau,
+                    w_update_gamma=args.w_update_gamma,
+                    w_max_in_think=args.w_max_in_think,
+                    handoff_after_think=args.handoff_after_think,
+                    min_handoff_remaining=args.min_handoff_remaining,
+                    think_end_token_ids=think_end_ids,
                     seed=args.seed,
                     on_job_complete=_on_job_done,
                 )
@@ -525,6 +578,14 @@ def _run_three_stream_arm(
                         calibrate_marginal=calibrate_marginal,
                         handoff_w=args.handoff_w,
                         max_guided_tokens=min(args.max_guided_tokens, args.max_tokens),
+                        max_total_tokens=args.max_tokens,
+                        d_p_min=args.d_p_min,
+                        d_tau=args.d_tau,
+                        w_update_gamma=args.w_update_gamma,
+                        w_max_in_think=args.w_max_in_think,
+                        handoff_after_think=args.handoff_after_think,
+                        min_handoff_remaining=args.min_handoff_remaining,
+                        think_end_token_ids=think_end_ids,
                         sync_check_interval=args.sync_check_interval,
                         seed=batch_seed,
                     )
@@ -544,6 +605,16 @@ def _run_three_stream_arm(
                                     "handed_off": res.handed_off[flat],
                                     "handoff_step": res.handoff_steps[flat],
                                     "valid_len": res.valid_lens[flat],
+                                    "active_steps": (
+                                        res.active_steps[flat]
+                                        if res.active_steps is not None
+                                        else None
+                                    ),
+                                    "closed_think_in_engine": (
+                                        res.closed_think_in_engine[flat]
+                                        if res.closed_think_in_engine is not None
+                                        else None
+                                    ),
                                     "guided_token_ids": res.guided_token_ids[flat],
                                 }
                             )
@@ -654,6 +725,8 @@ def _run_three_stream_arm(
                                 "handed_off": tr["handed_off"],
                                 "handoff_step": tr["handoff_step"],
                                 "guided_len": len(guided_ids),
+                                "active_steps": tr.get("active_steps"),
+                                "closed_think_in_engine": tr.get("closed_think_in_engine"),
                                 "suffix_len": len(suffix_ids),
                                 "total_tokens": len(full_ids),
                                 "closed_think": g["closed_think"],
@@ -687,6 +760,7 @@ def _run_three_stream_arm(
         seed=args.seed,
         train_by_id=train_by_id,
         num_rollouts=args.num_rollouts,
+        args=args,
     )
 
 
@@ -698,6 +772,7 @@ def _select_and_save_arm(
     seed: int,
     train_by_id: dict[str, dict[str, Any]] | None = None,
     num_rollouts: int | None = None,
+    args: argparse.Namespace | None = None,
 ) -> None:
     """Filter verified closed-think traces and select at most 1 per unlocked problem."""
     if train_by_id is not None and num_rollouts is not None:
@@ -748,16 +823,50 @@ def _select_and_save_arm(
     write_jsonl(selected_path, selected)
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    diag = compute_generation_diagnostics(ordered, selected, tokenizer=tokenizer)
+    exclude_ids = (
+        [x.strip() for x in args.exclude_problem_ids.split(",") if x.strip()]
+        if args is not None and getattr(args, "exclude_problem_ids", None)
+        else ["dapo_00053"]
+    )
+    diag = compute_generation_diagnostics(
+        ordered,
+        selected,
+        tokenizer=tokenizer,
+        exclude_problem_ids=exclude_ids,
+    )
     diag["arm"] = arm
     diag["model"] = model_id
+    if args is not None and arm in ("uncalibrated_bayes", "marginal_unmix"):
+        diag["decoding_config"] = {
+            "d_p_min": args.d_p_min,
+            "d_tau": args.d_tau,
+            "w_update_gamma": args.w_update_gamma,
+            "w_max_in_think": args.w_max_in_think,
+            "handoff_after_think": args.handoff_after_think,
+            "min_handoff_remaining": args.min_handoff_remaining,
+            "handoff_w": args.handoff_w,
+        }
     write_json(diag_path, diag)
+    act_str = (
+        f"{100.0 * diag['active_step_rate']:.1f}%"
+        if diag.get("active_step_rate") is not None
+        else "n/a"
+    )
     logger.info(
-        "[%s] Unlocked %d / %d (unlock_pass@G=%.3f) | mean_think_tokens=%.1f | pivots=%.2f",
+        "[%s] Unlocked %d / %d (pass@G=%.3f | unambig=%d/%d=%.3f) | "
+        "active=%s | closed_think=%.1f%% | gold_in_think=%.1f%% | hint_leak=%.1f%% | "
+        "mean_think_tokens=%.1f | pivots=%.2f",
         arm,
         diag["num_unlocked"],
         diag["num_problems"],
         diag["unlock_pass_at_g"],
+        diag["num_unlocked_unambiguous"],
+        diag["num_problems_unambiguous"],
+        diag["unlock_pass_at_g_unambiguous"],
+        act_str,
+        100.0 * diag["closed_think_rate"],
+        100.0 * diag["gold_in_think_rate"],
+        100.0 * diag["hint_leak_rate"],
         diag["mean_think_tokens"],
         diag["mean_pivot_total"],
     )
